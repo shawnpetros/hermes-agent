@@ -177,7 +177,8 @@ class TestSlackApprovalAction:
         mock_client = adapter._team_clients["T1"]
         mock_client.chat_update = AsyncMock()
 
-        with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve:
+        with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve, \
+             patch("tools.approval.has_blocking_approval", return_value=True):
             await adapter._handle_approval_action(ack, body, action)
 
         ack.assert_called_once()
@@ -229,12 +230,44 @@ class TestSlackApprovalAction:
         mock_client = adapter._team_clients["T1"]
         mock_client.chat_update = AsyncMock()
 
-        with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve:
+        with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve, \
+             patch("tools.approval.has_blocking_approval", return_value=True):
             await adapter._handle_approval_action(ack, body, action)
 
         mock_resolve.assert_called_once_with("session-key", "deny")
         update_kwargs = mock_client.chat_update.call_args[1]
         assert "Denied by alice" in update_kwargs["text"]
+
+    @pytest.mark.asyncio
+    async def test_expired_after_gateway_restart_updates_message(self):
+        adapter = _make_adapter()
+        # No _approval_resolved entry simulates a gateway restart after the
+        # Block Kit prompt was posted.
+        ack = AsyncMock()
+        body = {
+            "message": {
+                "ts": "9.9",
+                "blocks": [
+                    {"type": "section", "text": {"type": "mrkdwn", "text": "approval prompt"}},
+                    {"type": "actions", "elements": []},
+                ],
+            },
+            "channel": {"id": "C1"},
+            "user": {"name": "alice"},
+        }
+        action = {"action_id": "hermes_approve_once", "value": "session-key"}
+        mock_client = adapter._team_clients["T1"]
+        mock_client.chat_update = AsyncMock()
+
+        with patch("tools.approval.resolve_gateway_approval") as mock_resolve, \
+             patch("tools.approval.has_blocking_approval", return_value=False):
+            await adapter._handle_approval_action(ack, body, action)
+
+        ack.assert_called_once()
+        mock_resolve.assert_not_called()
+        update_kwargs = mock_client.chat_update.call_args[1]
+        assert "Approval expired" in update_kwargs["text"]
+        assert "rerun the command" in update_kwargs["text"]
 
 
 # ===========================================================================

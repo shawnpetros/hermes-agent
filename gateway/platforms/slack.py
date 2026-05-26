@@ -2661,8 +2661,47 @@ class SlackAdapter(BasePlatformAdapter):
         }
         choice = choice_map.get(action_id, "deny")
 
-        # Prevent double-clicks — atomic pop; first caller gets False, others get True (default)
-        if self._approval_resolved.pop(msg_ts, True):
+        # Prevent double-clicks, but do not fail silently on stale approval
+        # prompts. Gateway restarts intentionally clear the in-memory pending
+        # approval queue; old Slack buttons should update to an explicit expired
+        # state instead of appearing broken.
+        known_prompt = msg_ts in self._approval_resolved
+        if known_prompt and self._approval_resolved.pop(msg_ts, True):
+            return
+
+        approval_live = False
+        try:
+            from tools.approval import has_blocking_approval
+            approval_live = has_blocking_approval(session_key)
+        except Exception:
+            approval_live = False
+
+        if not approval_live:
+            original_text = ""
+            for block in message.get("blocks", []):
+                if block.get("type") == "section":
+                    original_text = block.get("text", {}).get("text", "")
+                    break
+            expired_text = (
+                f"⚠️ Approval expired or the gateway restarted before {user_name}'s click. "
+                "Please rerun the command if it is still needed."
+            )
+            updated_blocks = [
+                {
+                    "type": "section",
+                    "text": {"type": "mrkdwn", "text": original_text or "Command approval request"},
+                },
+                {"type": "context", "elements": [{"type": "mrkdwn", "text": expired_text}]},
+            ]
+            try:
+                await self._get_client(channel_id).chat_update(
+                    channel=channel_id,
+                    ts=msg_ts,
+                    text=expired_text,
+                    blocks=updated_blocks,
+                )
+            except Exception as e:
+                logger.warning("[Slack] Failed to update expired approval message: %s", e)
             return
 
         # Update the message to show the decision and remove buttons
