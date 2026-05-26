@@ -1,6 +1,7 @@
 """Tests for Slack Block Kit approval buttons and thread context fetching."""
 
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -44,7 +45,7 @@ def _ensure_slack_mock():
 _ensure_slack_mock()
 
 from gateway.platforms.slack import SlackAdapter
-from gateway.config import Platform, PlatformConfig
+from gateway.config import PlatformConfig
 
 
 def _make_adapter():
@@ -269,6 +270,47 @@ class TestSlackApprovalAction:
         assert "Approval expired" in update_kwargs["text"]
         assert "rerun the command" in update_kwargs["text"]
 
+
+class TestSlackSignalReviewAction:
+    """Test Avistar signal-review button handling."""
+
+    @pytest.mark.asyncio
+    async def test_records_choice_and_removes_buttons(self, tmp_path, monkeypatch):
+        adapter = _make_adapter()
+        ack = AsyncMock()
+        audit_path = tmp_path / "actions.jsonl"
+        monkeypatch.setenv("AVISTAR_SIGNAL_ACTION_LOG", str(audit_path))
+        body = {
+            "message": {
+                "ts": "7.7",
+                "blocks": [
+                    {"type": "section", "text": {"type": "mrkdwn", "text": "candidate"}},
+                    {"type": "actions", "block_id": "avistar_signal_actions", "elements": []},
+                ],
+            },
+            "channel": {"id": "C1"},
+            "user": {"id": "U1", "name": "shawn"},
+        }
+        action = {
+            "action_id": "avistar_signal_option_a",
+            "value": json.dumps({
+                "candidate_id": "candidate-1",
+                "option_label": "Draft synthesis doc",
+            }),
+        }
+        mock_client = adapter._team_clients["T1"]
+        mock_client.chat_update = AsyncMock()
+
+        await adapter._handle_signal_review_action(ack, body, action)
+
+        ack.assert_called_once()
+        update_kwargs = mock_client.chat_update.call_args[1]
+        assert "Option A selected by shawn" in update_kwargs["text"]
+        assert all(block.get("block_id") != "avistar_signal_actions" for block in update_kwargs["blocks"])
+        records = [json.loads(line) for line in audit_path.read_text().splitlines()]
+        assert records[0]["candidate_id"] == "candidate-1"
+        assert records[0]["option"] == "A"
+        assert records[0]["option_label"] == "Draft synthesis doc"
 
 # ===========================================================================
 # _fetch_thread_context
