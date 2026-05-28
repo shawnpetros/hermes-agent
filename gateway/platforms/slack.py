@@ -687,6 +687,17 @@ class SlackAdapter(BasePlatformAdapter):
             ):
                 self._app.action(_action_id)(self._handle_slash_confirm_action)
 
+            # Register Block Kit action handlers for Avistar signal-review buttons.
+            # These are non-executing HITL queue approvals: they record/update the
+            # message only. Penny still acts in a normal follow-up turn.
+            for _action_id in (
+                "avistar_signal_option_a",
+                "avistar_signal_option_b",
+                "avistar_signal_option_c",
+                "avistar_signal_option_d",
+            ):
+                self._app.action(_action_id)(self._handle_signal_review_action)
+
             # Register Avistar Signal Workbench second-review buttons. These
             # are intentionally narrow: they mutate only local work-card state
             # via /root/.hermes/scripts/avistar_workbench_second_review.py.
@@ -2402,6 +2413,91 @@ class SlackAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.error("[Slack] send_slash_confirm failed: %s", e, exc_info=True)
             return SendResult(success=False, error=str(e))
+
+    async def _handle_signal_review_action(self, ack, body, action) -> None:
+        """Handle Avistar signal-pipeline review buttons.
+
+        This intentionally does not execute the selected action. It only marks
+        the review prompt with the user's choice and writes a small audit record
+        so Penny can act in a normal, explicit follow-up turn.
+        """
+        await ack()
+
+        action_id = action.get("action_id", "")
+        raw_value = action.get("value", "")
+        message = body.get("message", {})
+        msg_ts = message.get("ts", "")
+        channel_id = body.get("channel", {}).get("id", "")
+        user_name = body.get("user", {}).get("name", "unknown")
+        user_id = body.get("user", {}).get("id", "")
+
+        allowed_csv = os.getenv("SLACK_ALLOWED_USERS", "").strip()
+        if allowed_csv:
+            allowed_ids = {uid.strip() for uid in allowed_csv.split(",") if uid.strip()}
+            if "*" not in allowed_ids and user_id not in allowed_ids:
+                logger.warning(
+                    "[Slack] Unauthorized signal-review click by %s (%s) — ignoring",
+                    user_name, user_id,
+                )
+                return
+
+        option_map = {
+            "avistar_signal_option_a": "A",
+            "avistar_signal_option_b": "B",
+            "avistar_signal_option_c": "C",
+            "avistar_signal_option_d": "D",
+        }
+        option = option_map.get(action_id, "?")
+        try:
+            payload = json.loads(raw_value) if raw_value else {}
+        except Exception:
+            payload = {"raw_value": raw_value}
+        option_label = payload.get("option_label") or option
+        candidate_id = payload.get("candidate_id") or msg_ts
+
+        original_blocks = message.get("blocks", []) or []
+        updated_blocks = [
+            block for block in original_blocks
+            if not (block.get("type") == "actions" and block.get("block_id") == "avistar_signal_actions")
+        ]
+        decision_text = f"✅ Option {option} selected by {user_name}: {option_label}"
+        updated_blocks.append({
+            "type": "context",
+            "elements": [{"type": "mrkdwn", "text": decision_text}],
+        })
+
+        try:
+            await self._get_client(channel_id).chat_update(
+                channel=channel_id,
+                ts=msg_ts,
+                text=decision_text,
+                blocks=updated_blocks,
+            )
+        except Exception as e:
+            logger.warning("[Slack] Failed to update signal-review message: %s", e)
+
+        try:
+            audit_path = _Path(os.getenv(
+                "AVISTAR_SIGNAL_ACTION_LOG",
+                "/root/avistar/wiki/inbox/signal-pipeline/actions.jsonl",
+            ))
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            record = {
+                "kind": "avistar_signal_review_choice",
+                "candidate_id": candidate_id,
+                "option": option,
+                "option_label": option_label,
+                "user_id": user_id,
+                "user_name": user_name,
+                "channel_id": channel_id,
+                "message_ts": msg_ts,
+                "selected_at": time.time(),
+                "payload": payload,
+            }
+            with audit_path.open("a") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+        except Exception as e:
+            logger.warning("[Slack] Failed to write signal-review audit record: %s", e)
 
     async def _handle_avistar_workbench_second_review_action(self, ack, body, action) -> None:
         """Handle Avistar Signal Workbench second-review buttons.

@@ -791,6 +791,10 @@ async def test_run_agent_suppresses_interim_commentary_by_default(monkeypatch, t
         tmp_path,
         CommentaryAgent,
         session_id="sess-commentary-default-off",
+        platform=Platform.SLACK,
+        chat_id="C08UVDGA9C4",
+        chat_type="group",
+        thread_id="17585",
     )
 
     assert result.get("already_sent") is not True
