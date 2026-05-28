@@ -57,6 +57,7 @@ def _is_no_reply_sentinel(content: Any) -> bool:
     """Return True when ``content`` is the explicit Slack no-reply sentinel."""
     return isinstance(content, str) and content.strip() == "NO_REPLY"
 
+
 # ContextVar carrying the user_id of the slash-command invoker.
 # Set in _handle_slash_command, read in send() to match the correct
 # stashed response_url when multiple users issue commands on the same
@@ -685,6 +686,16 @@ class SlackAdapter(BasePlatformAdapter):
                 "hermes_confirm_cancel",
             ):
                 self._app.action(_action_id)(self._handle_slash_confirm_action)
+
+            # Register Avistar Signal Workbench second-review buttons. These
+            # are intentionally narrow: they mutate only local work-card state
+            # via /root/.hermes/scripts/avistar_workbench_second_review.py.
+            for _action_id in (
+                "avistar_wb_2nd_approve",
+                "avistar_wb_2nd_revise",
+                "avistar_wb_2nd_cancel",
+            ):
+                self._app.action(_action_id)(self._handle_avistar_workbench_second_review_action)
 
             # Start Socket Mode handler in background
             self._handler = AsyncSocketModeHandler(self._app, app_token, proxy=proxy_url)
@@ -2391,6 +2402,132 @@ class SlackAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.error("[Slack] send_slash_confirm failed: %s", e, exc_info=True)
             return SendResult(success=False, error=str(e))
+
+    async def _handle_avistar_workbench_second_review_action(self, ack, body, action) -> None:
+        """Handle Avistar Signal Workbench second-review buttons.
+
+        This is deliberately not a general plugin surface. It records exactly
+        one local workbench state transition for the card encoded in the Slack
+        button value, then updates the review message to show the result.
+        """
+        await ack()
+
+        import importlib.util as _importlib_util
+        import json as _json
+        from pathlib import Path as _Path
+
+        action_id = action.get("action_id", "")
+        value = action.get("value", "") or "{}"
+        message = body.get("message", {})
+        msg_ts = message.get("ts", "")
+        channel_id = body.get("channel", {}).get("id", "")
+        user_name = body.get("user", {}).get("name", "unknown")
+        user_id = body.get("user", {}).get("id", "")
+
+        allowed_csv = os.getenv("SLACK_ALLOWED_USERS", "").strip()
+        if allowed_csv:
+            allowed_ids = {uid.strip() for uid in allowed_csv.split(",") if uid.strip()}
+            if "*" not in allowed_ids and user_id not in allowed_ids:
+                logger.warning(
+                    "[Slack] Unauthorized workbench second-review click by %s (%s) — ignoring",
+                    user_name, user_id,
+                )
+                return
+
+        decision_map = {
+            "avistar_wb_2nd_approve": "approve",
+            "avistar_wb_2nd_revise": "revise",
+            "avistar_wb_2nd_cancel": "cancel",
+        }
+        decision = decision_map.get(action_id)
+        try:
+            payload = _json.loads(value)
+        except Exception:
+            payload = {}
+        card_id = str(payload.get("card_id") or "").strip()
+        if not decision or not card_id:
+            logger.warning("[Slack] Malformed workbench second-review action: id=%s value=%s", action_id, value)
+            return
+
+        script = _Path("/root/.hermes/scripts/avistar_workbench_second_review.py")
+        spec = _importlib_util.spec_from_file_location("avistar_workbench_second_review_runtime", script)
+        if spec is None or spec.loader is None:
+            logger.error("[Slack] Could not load workbench second-review module from %s", script)
+            return
+        mod = _importlib_util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        reason = None
+        instruction = None
+        if decision == "revise":
+            instruction = "Revision requested from Slack second-review button. Add details in thread."
+        if decision == "cancel":
+            reason = "Cancelled from Slack second-review button."
+
+        try:
+            result = mod.apply_transition(
+                card_id=card_id,
+                decision=decision,
+                reviewer=user_name or user_id,
+                instruction=instruction,
+                reason=reason,
+            )
+            ok = bool(result.get("ok"))
+        except Exception as exc:  # noqa: BLE001 - Slack handler must not crash Socket Mode
+            logger.error("[Slack] Workbench second-review transition failed: %s", exc, exc_info=True)
+            ok = False
+            result = {"ok": False, "card_id": card_id, "decision": decision, "error": str(exc)}
+
+        label = {
+            "approve": "Approved",
+            "revise": "Sent back for revision",
+            "cancel": "Cancelled",
+        }.get(decision, decision)
+        status_text = (
+            f"✅ {label} `{card_id}` by {user_name}"
+            if ok else
+            f"⚠️ Could not apply {decision} to `{card_id}`: {result.get('error', 'unknown error')}"
+        )
+
+        # Remove only the action block for this card so other cards remain
+        # clickable in the same rollup. Add a context line with the decision.
+        try:
+            blocks = list(message.get("blocks") or [])
+            new_blocks = []
+            target_block = f"avistar_wb_2nd_actions_{card_id}"
+            inserted = False
+            for block in blocks:
+                if block.get("block_id") == target_block:
+                    new_blocks.append({
+                        "type": "context",
+                        "elements": [{"type": "mrkdwn", "text": status_text}],
+                    })
+                    inserted = True
+                    continue
+                new_blocks.append(block)
+            if not inserted:
+                new_blocks.append({
+                    "type": "context",
+                    "elements": [{"type": "mrkdwn", "text": status_text}],
+                })
+            await self._get_client(channel_id).chat_update(
+                channel=channel_id,
+                ts=msg_ts,
+                text=status_text,
+                blocks=new_blocks,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Slack] Failed to update workbench review message: %s", exc)
+
+        try:
+            thread_ts = message.get("thread_ts") or msg_ts
+            await self._get_client(channel_id).chat_postMessage(
+                channel=channel_id,
+                thread_ts=thread_ts,
+                text=status_text,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Slack] Failed to post workbench second-review ack: %s", exc)
 
     async def _handle_slash_confirm_action(self, ack, body, action) -> None:
         """Handle a slash-confirm button click from Block Kit."""
