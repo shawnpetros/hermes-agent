@@ -322,6 +322,46 @@ def _slack_allows_intermediate_messages(source: Any) -> bool:
         return False
 
 
+def _display_channel_keys_for_source(source: Any) -> tuple[str, ...]:
+    """Return display.channels lookup keys for a gateway source.
+
+    Keys are most-specific first so ``display.channels.slack:C123:thread`` can
+    override ``display.channels.slack:C123``, which in turn overrides
+    ``display.platforms.slack``.
+    """
+    try:
+        platform = _gateway_platform_value(getattr(source, "platform", None))
+        chat_id = str(getattr(source, "chat_id", "") or "").strip()
+        if not platform or not chat_id:
+            return ()
+        thread_id = str(getattr(source, "thread_id", "") or "").strip()
+        keys = []
+        if thread_id:
+            keys.append(f"{platform}:{chat_id}:{thread_id}")
+        keys.append(f"{platform}:{chat_id}")
+        return tuple(keys)
+    except Exception:
+        return ()
+
+
+def _resolve_display_setting_for_source(
+    user_config: dict,
+    source: Any,
+    platform_key: str,
+    setting: str,
+    fallback: Any = None,
+) -> Any:
+    from gateway.display_config import resolve_display_setting
+
+    return resolve_display_setting(
+        user_config,
+        platform_key,
+        setting,
+        fallback,
+        channel_keys=_display_channel_keys_for_source(source),
+    )
+
+
 def _prepare_gateway_status_message(platform: Any, event_type: str, message: str) -> Optional[str]:
     """Filter/sanitize agent status callbacks before platform delivery."""
     text = str(message or "").strip()
@@ -3528,11 +3568,11 @@ class GatewayRunner:
         # Build a status-rich acknowledgment. Mobile chat defaults keep this
         # terse; detailed iteration/tool state is still available in logs and
         # can be opted in per platform via display.platforms.<platform>.busy_ack_detail.
-        from gateway.display_config import resolve_display_setting
         status_parts = []
         busy_ack_detail_enabled = bool(
-            resolve_display_setting(
+            _resolve_display_setting_for_source(
                 _load_gateway_config(),
+                event.source,
                 _platform_config_key(event.source.platform),
                 "busy_ack_detail",
                 True,
@@ -9585,11 +9625,11 @@ class GatewayRunner:
                     source, session_entry, reason="agent-result-compression",
                 )
 
-            # Prepend reasoning/thinking if display is enabled (per-platform)
+            # Prepend reasoning/thinking if display is enabled.
             try:
-                from gateway.display_config import resolve_display_setting as _rds
-                _show_reasoning_effective = _rds(
+                _show_reasoning_effective = _resolve_display_setting_for_source(
                     _load_gateway_config(),
+                    source,
                     _platform_config_key(source.platform),
                     "show_reasoning",
                     getattr(self, "_show_reasoning", False),
@@ -16768,9 +16808,8 @@ class GatewayRunner:
 
         platform_key = _platform_config_key(source.platform)
         user_config = _load_gateway_config()
-        from gateway.display_config import resolve_display_setting
-        _plat_streaming = resolve_display_setting(
-            user_config, platform_key, "streaming"
+        _plat_streaming = _resolve_display_setting_for_source(
+            user_config, source, platform_key, "streaming"
         )
         _streaming_enabled = (
             _scfg.enabled and _scfg.transport != "off"
@@ -17020,21 +17059,19 @@ class GatewayRunner:
         if not isinstance(display_config, dict):
             display_config = {}
 
-        # Per-platform display settings — resolve via display_config module
-        # which checks display.platforms.<platform>.<key> first, then
-        # display.<key> global, then built-in platform defaults.
-        from gateway.display_config import resolve_display_setting
+        # Display settings resolve from display.channels.<platform>:<chat> first,
+        # then display.platforms.<platform>, then display.<key> globals.
 
         # Apply tool preview length config (0 = no limit)
         try:
             from agent.display import set_tool_preview_max_len
-            _tpl = resolve_display_setting(user_config, platform_key, "tool_preview_length", 0)
+            _tpl = _resolve_display_setting_for_source(user_config, source, platform_key, "tool_preview_length", 0)
             set_tool_preview_max_len(int(_tpl) if _tpl else 0)
         except Exception:
             pass
 
         # Tool progress mode — resolved per-platform with env var fallback
-        _resolved_tp = resolve_display_setting(user_config, platform_key, "tool_progress")
+        _resolved_tp = _resolve_display_setting_for_source(user_config, source, platform_key, "tool_progress")
         _env_tp = os.getenv("HERMES_TOOL_PROGRESS_MODE")
         _display_cfg = display_config if isinstance(display_config, dict) else {}
         _platforms_cfg = _display_cfg.get("platforms") or {}
@@ -17071,8 +17108,9 @@ class GatewayRunner:
             source.platform != Platform.WEBHOOK
             and _slack_allows_intermediate_messages(source)
             and bool(
-                resolve_display_setting(
+                _resolve_display_setting_for_source(
                     user_config,
+                    source,
                     platform_key,
                     "interim_assistant_messages",
                     True,
@@ -17134,7 +17172,7 @@ class GatewayRunner:
         # are collected here and deleted after the final response lands.
         # Failed runs skip cleanup so the bubbles remain as breadcrumbs.
         _cleanup_progress = bool(
-            resolve_display_setting(user_config, platform_key, "cleanup_progress")
+            _resolve_display_setting_for_source(user_config, source, platform_key, "cleanup_progress")
         )
         _cleanup_adapter = self.adapters.get(source.platform) if _cleanup_progress else None
         if _cleanup_adapter is not None and (
@@ -17776,8 +17814,8 @@ class GatewayRunner:
             # Per-platform streaming gate: display.platforms.<plat>.streaming
             # can disable streaming for specific platforms even when the global
             # streaming config is enabled.
-            _plat_streaming = resolve_display_setting(
-                user_config, platform_key, "streaming"
+            _plat_streaming = _resolve_display_setting_for_source(
+                user_config, source, platform_key, "streaming"
             )
             # None = no per-platform override → follow global config
             _streaming_enabled = (
@@ -17958,8 +17996,9 @@ class GatewayRunner:
             agent.request_overrides = turn_route.get("request_overrides") or {}
 
             _background_review_notifications_enabled = bool(
-                resolve_display_setting(
+                _resolve_display_setting_for_source(
                     user_config,
+                    source,
                     platform_key,
                     "background_review_notifications",
                     True,
@@ -18677,8 +18716,9 @@ class GatewayRunner:
         _NOTIFY_INTERVAL_RAW = _float_env("HERMES_AGENT_NOTIFY_INTERVAL", 180)
         _NOTIFY_INTERVAL = _NOTIFY_INTERVAL_RAW if _NOTIFY_INTERVAL_RAW > 0 else None
         if not bool(
-            resolve_display_setting(
+            _resolve_display_setting_for_source(
                 user_config,
+                source,
                 platform_key,
                 "long_running_notifications",
                 True,
@@ -18709,8 +18749,9 @@ class GatewayRunner:
                 _agent_ref = agent_holder[0]
                 _status_detail = ""
                 _want_iteration_detail = bool(
-                    resolve_display_setting(
+                    _resolve_display_setting_for_source(
                         user_config,
+                        source,
                         platform_key,
                         "busy_ack_detail",
                         True,

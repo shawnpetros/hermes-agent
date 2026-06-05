@@ -4,10 +4,11 @@ Provides ``resolve_display_setting()`` — the single entry-point for reading
 display settings with platform-specific overrides and sensible defaults.
 
 Resolution order (first non-None wins):
-    1. ``display.platforms.<platform>.<key>``  — explicit per-platform user override
-    2. ``display.<key>``                       — global user setting
-    3. ``_PLATFORM_DEFAULTS[<platform>][<key>]``  — built-in sensible default
-    4. ``_GLOBAL_DEFAULTS[<key>]``              — built-in global default
+    1. ``display.channels.<platform>:<chat>[:<thread>].<key>`` — channel/thread override
+    2. ``display.platforms.<platform>.<key>``                  — per-platform override
+    3. ``display.<key>``                                       — global user setting
+    4. ``_PLATFORM_DEFAULTS[<platform>][<key>]``               — built-in sensible default
+    5. ``_GLOBAL_DEFAULTS[<key>]``                             — built-in global default
 
 Exception: ``display.streaming`` is CLI-only.  Gateway streaming follows the
 top-level ``streaming`` config unless ``display.platforms.<platform>.streaming``
@@ -150,8 +151,9 @@ def resolve_display_setting(
     platform_key: str,
     setting: str,
     fallback: Any = None,
+    channel_keys: list[str] | tuple[str, ...] | str | None = None,
 ) -> Any:
-    """Resolve a display setting with per-platform override support.
+    """Resolve a display setting with channel and per-platform overrides.
 
     Parameters
     ----------
@@ -164,6 +166,9 @@ def resolve_display_setting(
         Display setting name (e.g. ``"tool_progress"``, ``"show_reasoning"``).
     fallback : Any
         Fallback value when the setting isn't found anywhere.
+    channel_keys : list[str] | tuple[str, ...] | str | None
+        Optional channel/thread keys to check before platform settings, e.g.
+        ``"slack:C123"`` or ``("slack:C123:1700.1", "slack:C123")``.
 
     Returns
     -------
@@ -171,7 +176,22 @@ def resolve_display_setting(
     """
     display_cfg = user_config.get("display") or {}
 
-    # 1. Explicit per-platform override (display.platforms.<platform>.<key>)
+    # 1. Explicit per-channel/thread override
+    #    (display.channels.<platform>:<chat>[:<thread>].<key>).
+    channels = display_cfg.get("channels") or {}
+    if isinstance(channel_keys, str):
+        channel_iter = (channel_keys,)
+    else:
+        channel_iter = tuple(channel_keys or ())
+    if isinstance(channels, dict):
+        for channel_key in channel_iter:
+            channel_overrides = channels.get(channel_key)
+            if isinstance(channel_overrides, dict):
+                val = channel_overrides.get(setting)
+                if val is not None:
+                    return _normalise(setting, val)
+
+    # 2. Explicit per-platform override (display.platforms.<platform>.<key>)
     platforms = display_cfg.get("platforms") or {}
     plat_overrides = platforms.get(platform_key)
     if isinstance(plat_overrides, dict):
@@ -179,7 +199,7 @@ def resolve_display_setting(
         if val is not None:
             return _normalise(setting, val)
 
-    # 1b. Backward compat: display.tool_progress_overrides.<platform>
+    # 2b. Backward compat: display.tool_progress_overrides.<platform>
     if setting == "tool_progress":
         legacy = display_cfg.get("tool_progress_overrides")
         if isinstance(legacy, dict):

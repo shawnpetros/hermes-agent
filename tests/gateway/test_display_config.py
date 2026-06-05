@@ -1,5 +1,7 @@
 """Tests for gateway.display_config — per-platform display/verbosity resolver."""
 
+import pytest
+
 
 # ---------------------------------------------------------------------------
 # Resolver: resolution order
@@ -77,6 +79,50 @@ class TestResolveDisplaySetting:
         }
         assert resolve_display_setting(config, "slack", "tool_progress") == "off"
         assert resolve_display_setting(config, "telegram", "tool_progress") == "all"
+
+    def test_channel_override_wins_over_platform_override(self):
+        """display.channels.<platform>:<chat> beats platform settings."""
+        from gateway.display_config import resolve_display_setting
+
+        config = {
+            "display": {
+                "platforms": {"slack": {"show_reasoning": False}},
+                "channels": {"slack:C123": {"show_reasoning": True}},
+            }
+        }
+
+        assert (
+            resolve_display_setting(
+                config,
+                "slack",
+                "show_reasoning",
+                channel_keys="slack:C123",
+            )
+            is True
+        )
+
+    def test_thread_channel_override_wins_over_channel_override(self):
+        """Most-specific display.channels key wins."""
+        from gateway.display_config import resolve_display_setting
+
+        config = {
+            "display": {
+                "channels": {
+                    "slack:C123": {"tool_progress": "off"},
+                    "slack:C123:1700.1": {"tool_progress": "all"},
+                },
+            }
+        }
+
+        assert (
+            resolve_display_setting(
+                config,
+                "slack",
+                "tool_progress",
+                channel_keys=("slack:C123:1700.1", "slack:C123"),
+            )
+            == "all"
+        )
 
 
 # ---------------------------------------------------------------------------
